@@ -9,6 +9,24 @@ public enum OwnedODAAuthentication {
 
     public static func data(for request: URLRequest, legacySession: URLSession,
                             remoteSelected: Bool, validateAfterResponse: Bool = true) async throws -> (Data, URLResponse) {
+        // V3_GRANDSLAM_CLIENT_SPELLING_V1: see GrandSlamClientSpelling below.
+        let spelling = GrandSlamClientSpelling.shared
+        guard let first = spelling.first(for: request) else {
+            return try await transmit(request, legacySession: legacySession,
+                                      remoteSelected: remoteSelected, validateAfterResponse: validateAfterResponse)
+        }
+        let reply = try await transmit(first.request, legacySession: legacySession,
+                                       remoteSelected: remoteSelected, validateAfterResponse: validateAfterResponse)
+        guard let second = spelling.second(for: request, after: first, response: reply.1) else { return reply }
+        try Task.checkCancellation()
+        let retried = try await transmit(second.request, legacySession: legacySession,
+                                         remoteSelected: remoteSelected, validateAfterResponse: validateAfterResponse)
+        spelling.remember(second, response: retried.1)
+        return retried
+    }
+
+    private static func transmit(_ request: URLRequest, legacySession: URLSession,
+                                 remoteSelected: Bool, validateAfterResponse: Bool) async throws -> (Data, URLResponse) {
         guard let context = current else { return try await legacySession.data(for: request) }
         guard !remoteSelected else { throw OwnedODAAuthenticationError.conflictingRoutes }
         try context.checkActive()
@@ -17,6 +35,62 @@ public enum OwnedODAAuthentication {
         } onCancel: { context.invalidate() }
         if validateAfterResponse { try context.checkActive() }
         return result
+    }
+}
+
+/// Apple's sign-in front door refuses some spellings of the OS name in the client
+/// header with an HTML 503, before it reads the request. On 2026-12-23 it refused
+/// "macOS" and accepted "Mac OS X". Send the accepted spelling; if the opening
+/// handshake step is refused that way, send it once more with the other one, so a
+/// later reversal needs no new build. No other request and no other reply is
+/// retried, and only the sign-in address is changed.
+final class GrandSlamClientSpelling: @unchecked Sendable {
+    struct Attempt {
+        let index: Int
+        let request: URLRequest
+    }
+
+    static let shared = GrandSlamClientSpelling()
+    private static let tokens = ["<Mac OS X;", "<macOS;"]
+    private static let header = "X-Mme-Client-Info"
+    private let lock = NSLock()
+    private var preferred = 0
+
+    func first(for request: URLRequest) -> Attempt? {
+        let index = lock.withLock { preferred }
+        return Self.respelled(request, index)
+    }
+
+    func second(for request: URLRequest, after first: Attempt, response: URLResponse) -> Attempt? {
+        guard Self.isRefusal(response), Self.isOpeningHandshake(request) else { return nil }
+        return Self.respelled(request, 1 - first.index)
+    }
+
+    /// The later steps of the same sign-in must use the spelling that was accepted.
+    func remember(_ attempt: Attempt, response: URLResponse) {
+        guard !Self.isRefusal(response) else { return }
+        lock.withLock { preferred = attempt.index }
+    }
+
+    private static func respelled(_ request: URLRequest, _ index: Int) -> Attempt? {
+        guard request.url?.scheme == "https", request.url?.host == "gsa.apple.com",
+              request.url?.path == "/grandslam/GsService2",
+              let value = request.value(forHTTPHeaderField: header),
+              let present = tokens.first(where: { value.contains($0) }) else { return nil }
+        var copy = request
+        copy.setValue(value.replacingOccurrences(of: present, with: tokens[index]), forHTTPHeaderField: header)
+        return Attempt(index: index, request: copy)
+    }
+
+    private static func isRefusal(_ response: URLResponse) -> Bool {
+        (response as? HTTPURLResponse)?.statusCode == 503 && response.mimeType?.lowercased() == "text/html"
+    }
+
+    private static func isOpeningHandshake(_ request: URLRequest) -> Bool {
+        guard let body = request.httpBody,
+              let root = try? PropertyListSerialization.propertyList(from: body, format: nil) as? [String: Any],
+              let parameters = root["Request"] as? [String: Any] else { return false }
+        return parameters["o"] as? String == "init"
     }
 }
 
