@@ -9,6 +9,8 @@ public enum OwnedODAAuthentication {
 
     public static func data(for request: URLRequest, legacySession: URLSession,
                             remoteSelected: Bool, validateAfterResponse: Bool = true) async throws -> (Data, URLResponse) {
+        // V3_GRANDSLAM_CLIENT_NAME_V1: see GrandSlamClientName below.
+        let request = GrandSlamClientName.applied(to: request)
         // V3_GRANDSLAM_CLIENT_SPELLING_V1: see GrandSlamClientSpelling below.
         let spelling = GrandSlamClientSpelling.shared
         guard let first = spelling.first(for: request) else {
@@ -38,6 +40,32 @@ public enum OwnedODAAuthentication {
     }
 }
 
+/// The step a request to Apple's sign-in address performs, or nil for any other request.
+private func grandSlamStep(of request: URLRequest) -> String? {
+    guard request.url?.scheme == "https", request.url?.host == "gsa.apple.com",
+          request.url?.path == "/grandslam/GsService2", let body = request.httpBody,
+          let root = try? PropertyListSerialization.propertyList(from: body, format: nil) as? [String: Any],
+          let parameters = root["Request"] as? [String: Any] else { return nil }
+    return parameters["o"] as? String
+}
+
+/// Since 2026-12-25 Apple is reported to answer the opening handshake with -20970,
+/// without looking at the account, when the request names no app
+/// (FrizzleM/SideInstaller 02dea161). The password exchange says truthfully that
+/// it comes from SideStore. The names are fixed: the installed bundle identifier
+/// carries the owner's team and is never sent. Later steps stay as they were.
+enum GrandSlamClientName {
+    static let headers = ["X-Apple-I-Client-Bundle-Id": "com.SideStore.SideStore",
+                          "X-Apple-Client-App-Name": "SideStore"]
+
+    static func applied(to request: URLRequest) -> URLRequest {
+        guard let step = grandSlamStep(of: request), step == "init" || step == "complete" else { return request }
+        var named = request
+        headers.forEach { named.setValue($1, forHTTPHeaderField: $0) }
+        return named
+    }
+}
+
 /// Apple's sign-in front door refuses some spellings of the OS name in the client
 /// header with an HTML 503, before it reads the request. On 2026-12-23 it refused
 /// "macOS" and accepted "Mac OS X". Send the accepted spelling; if the opening
@@ -62,7 +90,7 @@ final class GrandSlamClientSpelling: @unchecked Sendable {
     }
 
     func second(for request: URLRequest, after first: Attempt, response: URLResponse) -> Attempt? {
-        guard Self.isRefusal(response), Self.isOpeningHandshake(request) else { return nil }
+        guard Self.isRefusal(response), grandSlamStep(of: request) == "init" else { return nil }
         return Self.respelled(request, 1 - first.index)
     }
 
@@ -84,13 +112,6 @@ final class GrandSlamClientSpelling: @unchecked Sendable {
 
     private static func isRefusal(_ response: URLResponse) -> Bool {
         (response as? HTTPURLResponse)?.statusCode == 503 && response.mimeType?.lowercased() == "text/html"
-    }
-
-    private static func isOpeningHandshake(_ request: URLRequest) -> Bool {
-        guard let body = request.httpBody,
-              let root = try? PropertyListSerialization.propertyList(from: body, format: nil) as? [String: Any],
-              let parameters = root["Request"] as? [String: Any] else { return false }
-        return parameters["o"] as? String == "init"
     }
 }
 
