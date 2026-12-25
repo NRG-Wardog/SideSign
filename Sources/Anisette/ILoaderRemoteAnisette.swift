@@ -11,6 +11,8 @@ public enum ILoaderRemoteEndpoint: String, Sendable, CaseIterable {
 
 public enum ILoaderRemoteError: LocalizedError, Sendable {
     case consentRequired, invalidProvider, providerProfileMismatch, invalidState, stateChanged, invalidResponse, resyncUnavailable
+    /// The server answered -45061: it no longer accepts the saved identity.
+    case reprovisionRequired
     case httpStatus(Int)
     public var reasonCode: String {
         switch self {
@@ -21,6 +23,7 @@ public enum ILoaderRemoteError: LocalizedError, Sendable {
         case .stateChanged: return "stateChanged"
         case .invalidResponse: return "invalidResponse"
         case .resyncUnavailable: return "resyncUnavailable"
+        case .reprovisionRequired: return "reprovisionRequired"
         case .httpStatus: return "httpStatus"
         }
     }
@@ -34,6 +37,7 @@ public enum ILoaderRemoteError: LocalizedError, Sendable {
         case .stateChanged: return "The temporary remote identity changed during this attempt. Start a new attempt."
         case .invalidResponse: return "The remote sign-in service returned an invalid response."
         case .resyncUnavailable: return "Anisette resynchronization could not be completed for this attempt."
+        case .reprovisionRequired: return "The remote sign-in service no longer accepts the saved identity."
         case .httpStatus(let code): return "The remote sign-in request returned HTTP \(code)."
         }
     }
@@ -307,12 +311,19 @@ public actor ILoaderRemoteAnisetteClient {
     }
     nonisolated static func decodeHeaders(_ data: Data) throws -> (mid: String, otp: String, routing: String) {
         guard data.count <= 1_048_576,
-              let value = try? JSONSerialization.jsonObject(with: data) as? [String: String],
-              value["result"] == "Headers",
+              let value = try? JSONSerialization.jsonObject(with: data) as? [String: String]
+        else { throw ILoaderRemoteError.invalidResponse }
+        // V3_REMOTE_REPROVISION_SIGNAL_V1: name the rejection so the owner can act
+        // on it. Only the fixed code is read; the server text is never surfaced,
+        // and nothing is erased or provisioned again here.
+        if value["result"] == "GetHeadersError", value["message"]?.contains("-45061") == true {
+            throw ILoaderRemoteError.reprovisionRequired
+        }
+        guard value["result"] == "Headers",
               let mid = value["X-Apple-I-MD-M"], ILoaderAuthenticationPolicy.validHeader(mid),
               let otp = value["X-Apple-I-MD"], ILoaderAuthenticationPolicy.validHeader(otp),
               let routing = value["X-Apple-I-MD-RINFO"], UInt64(routing) != nil else {
-            // Deliberately do not erase/reprovision state on provider -45061 or retry -80045.
+            // Deliberately do not erase/reprovision state or retry -80045.
             throw ILoaderRemoteError.invalidResponse
         }
         return (mid, otp, routing)
