@@ -11,6 +11,20 @@ public enum OwnedODAAuthentication {
                             remoteSelected: Bool, validateAfterResponse: Bool = true) async throws -> (Data, URLResponse) {
         // V3_GRANDSLAM_CLIENT_NAME_V1: see GrandSlamClientName below.
         let request = GrandSlamClientName.applied(to: request)
+        // V3_GRANDSLAM_OPENING_RECORD_V1: see GrandSlamOpeningRecord below.
+        guard let opening = GrandSlamOpeningRecord.current, let step = grandSlamStep(of: request) else {
+            return try await respelled(request, legacySession: legacySession,
+                                       remoteSelected: remoteSelected, validateAfterResponse: validateAfterResponse)
+        }
+        opening.willSend(step)
+        let reply = try await respelled(request, legacySession: legacySession,
+                                        remoteSelected: remoteSelected, validateAfterResponse: validateAfterResponse)
+        opening.received(reply, for: step)
+        return reply
+    }
+
+    private static func respelled(_ request: URLRequest, legacySession: URLSession,
+                                  remoteSelected: Bool, validateAfterResponse: Bool) async throws -> (Data, URLResponse) {
         // V3_GRANDSLAM_CLIENT_SPELLING_V1: see GrandSlamClientSpelling below.
         let spelling = GrandSlamClientSpelling.shared
         guard let first = spelling.first(for: request) else {
@@ -47,6 +61,42 @@ private func grandSlamStep(of request: URLRequest) -> String? {
           let root = try? PropertyListSerialization.propertyList(from: body, format: nil) as? [String: Any],
           let parameters = root["Request"] as? [String: Any] else { return nil }
     return parameters["o"] as? String
+}
+
+/// What one sign-in attempt learned from Apple's opening reply. Apple refuses most
+/// new Anisette identities there with -29004, before it looks at the account, and
+/// gives one identity the same answer every time (FrizzleM/SideInstaller 02dea161).
+/// The caller may then try a new identity, but only while no password proof has been
+/// sent. Only the transport writes here, from Apple's own reply to the opening step.
+public final class GrandSlamOpeningRecord: @unchecked Sendable {
+    @TaskLocal public static var current: GrandSlamOpeningRecord?
+    private static let identityRefusal = -29004
+    private let lock = NSLock()
+    private var refused = false
+    private var passedOpening = false
+
+    public init() {}
+
+    public var identityRefusedBeforeProof: Bool { lock.withLock { refused && !passedOpening } }
+
+    fileprivate func willSend(_ step: String) {
+        guard step != "init" else { return }
+        lock.withLock { passedOpening = true }
+    }
+
+    fileprivate func received(_ reply: (Data, URLResponse), for step: String) {
+        guard step == "init" else { return }
+        let value = Self.refusal(reply)
+        lock.withLock { refused = value }
+    }
+
+    private static func refusal(_ reply: (Data, URLResponse)) -> Bool {
+        guard (reply.1 as? HTTPURLResponse)?.statusCode == 200,
+              let root = try? PropertyListSerialization.propertyList(from: reply.0, format: nil) as? [String: Any],
+              let envelope = root["Response"] as? [String: Any],
+              let status = envelope["Status"] as? [String: Any] else { return false }
+        return status["ec"] as? Int == identityRefusal
+    }
 }
 
 /// Since 2026-12-25 Apple is reported to answer the opening handshake with -20970,

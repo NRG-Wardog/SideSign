@@ -16,7 +16,8 @@ final class Keychain: @unchecked Sendable {
     func remoteIdentityRouteBytes() throws -> Data? { nil }
     func remoteIdentityRouteMarker() throws -> V3RemoteRouteMarker? { nil }
     func commitRemoteIdentity(_ record: V3RemoteIdentityRecord, replacing old: V3RemoteIdentityRecord?,
-                              credentials: LCEmbeddedAuthenticationSnapshot, expectedRoute: Data) throws {
+                              credentials: LCEmbeddedAuthenticationSnapshot, expectedRoute: Data,
+                              rotatingRefused: Bool = false) throws {
         throw FixtureFailure.unscripted
     }
     func resetRemoteIdentity() throws { throw FixtureFailure.unscripted }
