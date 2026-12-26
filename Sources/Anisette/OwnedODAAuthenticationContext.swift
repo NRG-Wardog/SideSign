@@ -11,15 +11,27 @@ public enum OwnedODAAuthentication {
                             remoteSelected: Bool, validateAfterResponse: Bool = true) async throws -> (Data, URLResponse) {
         // V3_GRANDSLAM_CLIENT_NAME_V1: see GrandSlamClientName below.
         let request = GrandSlamClientName.applied(to: request)
-        // V3_GRANDSLAM_OPENING_RECORD_V1: see GrandSlamOpeningRecord below.
-        guard let opening = GrandSlamOpeningRecord.current, let step = grandSlamStep(of: request) else {
+        guard let step = grandSlamStep(of: request) else {
             return try await respelled(request, legacySession: legacySession,
                                        remoteSelected: remoteSelected, validateAfterResponse: validateAfterResponse)
         }
-        opening.willSend(step)
-        let reply = try await respelled(request, legacySession: legacySession,
+        // V3_GRANDSLAM_OPENING_RECORD_V1: see GrandSlamOpeningRecord below.
+        let opening = GrandSlamOpeningRecord.current
+        opening?.willSend(step)
+        var reply = try await respelled(request, legacySession: legacySession,
                                         remoteSelected: remoteSelected, validateAfterResponse: validateAfterResponse)
-        await opening.received(reply, for: step)
+        // V3_GRANDSLAM_BUSY_V1: see GrandSlamBusy below.
+        for halfSeconds in GrandSlamBusy.pauses(before: step) where GrandSlamBusy.isBusy(reply.1) {
+            await opening?.wasBusy()
+            for _ in 0..<halfSeconds {
+                try await Task.sleep(nanoseconds: 500_000_000)
+                try checkActive(remoteSelected: remoteSelected)
+            }
+            reply = try await transmit(GrandSlamClientSpelling.shared.first(for: request)?.request ?? request,
+                                       legacySession: legacySession, remoteSelected: remoteSelected,
+                                       validateAfterResponse: validateAfterResponse)
+        }
+        await opening?.received(reply, for: step)
         return reply
     }
 
@@ -44,10 +56,7 @@ public enum OwnedODAAuthentication {
     private static func transmit(_ request: URLRequest, legacySession: URLSession,
                                  remoteSelected: Bool, validateAfterResponse: Bool) async throws -> (Data, URLResponse) {
         guard let context = current else {
-            // Cancel ends the Remote Mac session at any moment, also while the reply before this
-            // request is still being handled. Creating a request in an ended URLSession raises an
-            // exception and ends the app.
-            if remoteSelected { try ILoaderRemoteAuthentication.current?.checkActive() }
+            try checkActive(remoteSelected: remoteSelected)
             return try await legacySession.data(for: request)
         }
         guard !remoteSelected else { throw OwnedODAAuthenticationError.conflictingRoutes }
@@ -57,6 +66,14 @@ public enum OwnedODAAuthentication {
         } onCancel: { context.invalidate() }
         if validateAfterResponse { try context.checkActive() }
         return result
+    }
+
+    // Cancel ends the session of a sign-in at any moment, also in a pause or while the reply before
+    // this request is still being handled. Creating a request in an ended URLSession raises an
+    // exception and ends the app.
+    private static func checkActive(remoteSelected: Bool) throws {
+        if let context = current { try context.checkActive() }
+        else if remoteSelected { try ILoaderRemoteAuthentication.current?.checkActive() }
     }
 }
 
@@ -77,16 +94,20 @@ private func grandSlamStep(of request: URLRequest) -> String? {
 /// `onAccepted` runs when that reply goes on to the password proof instead, before the
 /// proof is sent: the identity has passed, whatever becomes of the rest of the sign-in.
 /// Once Apple has accepted the proof as well, a later failure says nothing about it.
+/// `onBusy` runs for each reply that only asks to come back later.
 public final class GrandSlamOpeningRecord: @unchecked Sendable {
     @TaskLocal public static var current: GrandSlamOpeningRecord?
     private static let identityRefusal = -29004
     private let lock = NSLock()
     private let onAccepted: (@Sendable () async -> Void)?
+    private let onBusy: (@Sendable () async -> Void)?
     private var refused = false
     private var passedOpening = false
     private var passedProof = false
 
-    public init(onAccepted: (@Sendable () async -> Void)? = nil) { self.onAccepted = onAccepted }
+    public init(onAccepted: (@Sendable () async -> Void)? = nil, onBusy: (@Sendable () async -> Void)? = nil) {
+        self.onAccepted = onAccepted; self.onBusy = onBusy
+    }
 
     public var identityRefusedBeforeProof: Bool { lock.withLock { refused && !passedOpening } }
     public var proofSent: Bool { lock.withLock { passedOpening } }
@@ -96,6 +117,8 @@ public final class GrandSlamOpeningRecord: @unchecked Sendable {
         guard step != "init" else { return }
         lock.withLock { passedOpening = true }
     }
+
+    fileprivate func wasBusy() async { await onBusy?() }
 
     fileprivate func received(_ reply: (Data, URLResponse), for step: String) async {
         guard step == "init" || step == "complete" else { return }
@@ -115,6 +138,21 @@ public final class GrandSlamOpeningRecord: @unchecked Sendable {
               // Apple asks for a resync first and has not answered yet.
               status["hsc"] as? Int != 434 else { return nil }
         return status["ec"] as? Int
+    }
+}
+
+/// Apple's sign-in server says now and then, to any request, that it cannot answer (HTTP 5xx)
+/// or has too many of them (429). It has not looked at the request then, and usually answers a
+/// moment later. Each such reply used to end the sign-in: 66 of them in three days in another
+/// app (cartouche-app/Cartouche#606). iLoader repeats a 429 as well. The two steps that hold
+/// neither the password proof nor a code are sent again after these pauses, in half seconds.
+/// The proof is sent once: nobody can tell whether Apple counted one it did not answer.
+enum GrandSlamBusy {
+    static func pauses(before step: String) -> [Int] { step == "init" || step == "apptokens" ? [1, 2, 4, 8] : [] }
+
+    static func isBusy(_ response: URLResponse) -> Bool {
+        guard let status = (response as? HTTPURLResponse)?.statusCode else { return false }
+        return status == 429 || (500...599).contains(status)
     }
 }
 
@@ -139,8 +177,8 @@ enum GrandSlamClientName {
 /// header with an HTML 503, before it reads the request. On 2026-12-23 it refused
 /// "macOS" and accepted "Mac OS X". Send the accepted spelling; if the opening
 /// handshake step is refused that way, send it once more with the other one, so a
-/// later reversal needs no new build. No other request and no other reply is
-/// retried, and only the sign-in address is changed.
+/// later reversal needs no new build. No other request and no other reply changes
+/// the spelling, and only the sign-in address is changed.
 final class GrandSlamClientSpelling: @unchecked Sendable {
     struct Attempt {
         let index: Int
