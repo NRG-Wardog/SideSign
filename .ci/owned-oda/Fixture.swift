@@ -4,6 +4,9 @@ import FoundationNetworking
 #endif
 
 public struct AnisetteData: Sendable, Equatable { let value: Int }
+struct EndedRemoteSession: Error {}
+final class RemoteContext: Sendable { func checkActive() throws { throw EndedRemoteSession() } }
+enum ILoaderRemoteAuthentication { @TaskLocal static var current: RemoteContext? }
 
 final class Authorization: @unchecked Sendable {
     private let lock = NSLock()
@@ -159,6 +162,17 @@ actor BlobInputs {
             } catch {}
         }
         await scoped.finish()
-        print("PASS owned ODA context: staging, repeated fetch, pre-cancel, stale identity, joined cancellation, overlap, immutable blob, task-local shadow, conflicting routes")
+
+        // A Remote Mac request is not even created once its session has been ended.
+        let ended = URLSession(configuration: .ephemeral)
+        ended.invalidateAndCancel()
+        await ILoaderRemoteAuthentication.$current.withValue(RemoteContext()) {
+            do {
+                _ = try await OwnedODAAuthentication.data(for: URLRequest(url: URL(string: "https://example.invalid")!),
+                                                          legacySession: ended, remoteSelected: true)
+                fatalError("ended Remote Mac session admitted a request")
+            } catch { precondition(error is EndedRemoteSession) }
+        }
+        print("PASS owned ODA context: staging, repeated fetch, pre-cancel, stale identity, joined cancellation, overlap, immutable blob, task-local shadow, conflicting routes, ended remote session")
     }
 }
