@@ -157,6 +157,17 @@ public struct ILoaderRemoteProfile: Sendable, Equatable {
     public let userAgent: String
 }
 
+// V3_REMOTE_IDENTITY_FROM_COMPUTER_V1
+extension ILoaderRemoteProfile {
+    /// The Mac an existing identity was made as, under the same rules as the server's own answer.
+    /// Apple refused identities with -22410 where only this description had changed (xtool #538).
+    public static func describing(clientInfo: String, userAgent: String,
+                                  endpoint: ILoaderRemoteEndpoint) throws -> ILoaderRemoteProfile {
+        try ILoaderRemoteAnisetteClient.decodeProfile(
+            JSONEncoder().encode(["client_info": clientInfo, "user_agent": userAgent]), endpoint: endpoint)
+    }
+}
+
 public struct ILoaderRemoteState: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String { "Remote anisette state (redacted)" }
     public var debugDescription: String { description }
@@ -207,25 +218,50 @@ public struct ILoaderRemoteState: Sendable, Equatable, CustomStringConvertible, 
     }
 }
 
+/// The connection on which an identity is made. Creating a task in an invalidated URLSession
+/// raises an exception and ends the app, so a cancellation that comes just before is an error here.
+final class ILoaderRemoteSocketSession: @unchecked Sendable {
+    private let session = ILoaderRemoteTransport.makeSession()
+    private let lock = NSLock()
+    private var invalidated = false
+    func task(with url: URL) throws -> URLSessionWebSocketTask {
+        try lock.withLock {
+            guard !invalidated else { throw CancellationError() }
+            return session.webSocketTask(with: url)
+        }
+    }
+    func invalidate() {
+        lock.withLock { invalidated = true }
+        session.invalidateAndCancel()
+    }
+    deinit { session.invalidateAndCancel() }
+}
+
 /// Direct scoped RemoteV3 implementation. No AnisetteKit/native provisioner is constructed.
 public actor ILoaderRemoteAnisetteClient {
     public let endpoint: ILoaderRemoteEndpoint
-    private nonisolated let session = ILoaderRemoteTransport.makeSession()
+    private nonisolated let sockets = ILoaderRemoteSocketSession()
     private nonisolated let httpTransport = ILoaderRemoteHTTPTransport()
     private nonisolated let acquisitionTimeoutNanoseconds: UInt64
-    public init(endpoint: ILoaderRemoteEndpoint = .macJkcoxson, acquisitionTimeoutNanoseconds: UInt64 = 60_000_000_000) {
+    private nonisolated let knownProfile: ILoaderRemoteProfile?
+    /// Pass `profile` when it is already known: the server's own answer from this sign-in, or the
+    /// Mac an identity was made as. Otherwise the server is asked on each acquisition.
+    public init(endpoint: ILoaderRemoteEndpoint = .macJkcoxson, acquisitionTimeoutNanoseconds: UInt64 = 60_000_000_000,
+                profile: ILoaderRemoteProfile? = nil) {
         self.endpoint = endpoint
+        self.knownProfile = profile
         self.acquisitionTimeoutNanoseconds = min(acquisitionTimeoutNanoseconds, 60_000_000_000)
     }
-    deinit { httpTransport.invalidate(); session.invalidateAndCancel() }
+    deinit { invalidate() }
     public nonisolated func invalidate() {
         httpTransport.invalidate()
-        session.invalidateAndCancel()
+        sockets.invalidate()
     }
 
     public func fetchProfile() async throws -> ILoaderRemoteProfile {
         try Task.checkCancellation()
         _ = AuthenticationDiagnosticTrace.current?.beginProviderObservation(.selectedBranch(onDevice: false))
+        if let knownProfile { return knownProfile }
         let data = try await requestData(URLRequest(url: endpoint.url.appendingPathComponent("v3/client_info")))
         return try Self.decodeProfile(data, endpoint: endpoint)
     }
@@ -334,7 +370,7 @@ public actor ILoaderRemoteAnisetteClient {
         try Self.validateLookup(lookupData)
         var components = URLComponents(url: endpoint.url.appendingPathComponent("v3/provisioning_session"), resolvingAgainstBaseURL: false)!
         components.scheme = "wss"
-        let socket = session.webSocketTask(with: components.url!)
+        let socket = try sockets.task(with: components.url!)
         socket.maximumMessageSize = 8_388_608
         socket.resume()
         defer { socket.cancel(with: .normalClosure, reason: nil) }

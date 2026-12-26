@@ -228,6 +228,22 @@ func testProviderLifecycle(_ rows: inout [String]) async throws {
         try expect(changed.requests.count == 2 && changed.websocketURLs.isEmpty,"no profile fallback or reprovision")
         try expectJSONBody(changed.requests[1],["identifier":"AAECAwQFBgcICQoLDA0ODw==","adi_pb":"HyAh"],"profile update reuses get_headers identity")
     }
+    // An identity keeps the Mac it was made as, so a known profile is not asked for again.
+    let known = TransportScript([Step(body:try headersBody())])
+    try await SyntheticTransport.$current.withValue(known) {
+        let madeAs = try ILoaderRemoteProfile.describing(clientInfo:currentProfile,userAgent:syntheticAgent,endpoint:.macJkcoxson)
+        let client = ILoaderRemoteAnisetteClient(profile:madeAs)
+        let retained = state()
+        let (result, updated) = try await client.fetch(state:retained)
+        try expect(result.clientInfo == currentProfile && updated.profile == madeAs,"known profile is used unchanged")
+        try expect(updated.identity == retained.identity && updated.adiPB == retained.adiPB,"known profile retains installation identity and registration")
+        try expect(known.requests.compactMap { $0.url?.absoluteString } == ["https://mac-ani.jkcoxson.com/v3/get_headers"],"known profile needs no metadata request")
+    }
+    for (info, agent) in [("<PC> <Windows;11;1> <com.apple.akd/1.0>",syntheticAgent),(currentProfile,""),(currentProfile,"synthetic\r\nInjected: header")] {
+        try expectThrows("a description the server's own rules refuse is no known profile") {
+            _ = try ILoaderRemoteProfile.describing(clientInfo:info,userAgent:agent,endpoint:.macJkcoxson)
+        }
+    }
     let error = TransportScript([Step(body:try profileBody()),Step(body:try json(["result":"GetHeadersError","message":"-45061"]))])
     try await SyntheticTransport.$current.withValue(error) {
         let client = ILoaderRemoteAnisetteClient()
@@ -444,6 +460,14 @@ func testTimeoutAndLateCancellation(_ rows: inout [String]) async throws {
         catch let error as URLError { timedOut = error.code == .timedOut }
         try expect(timedOut && wsScript.websocketURLs.count == 1 && hanging.cancels >= 1,"bounded timeout cancels upgraded hanging websocket")
         try expect(wsScript.requests.count == 2 && hanging.sent.count == 1,"websocket timeout no provisioning retry/fallback")
+    }
+    let late = TransportScript([])
+    try await SyntheticTransport.$current.withValue(late) {
+        let sockets = ILoaderRemoteSocketSession()
+        _ = try sockets.task(with:URL(string:"wss://unused.invalid/")!)
+        sockets.invalidate()
+        try await expectAsyncThrows("no socket after invalidation") { _ = try sockets.task(with:URL(string:"wss://unused.invalid/")!) }
+        try expect(late.websocketURLs.count == 1 && late.cancelCount >= 1,"a late cancellation opens nothing")
     }
     let flag = CancellationFlag()
     let context = ILoaderRemoteAuthenticationContext(now:{

@@ -21,6 +21,9 @@ final class Keychain: @unchecked Sendable {
         throw FixtureFailure.unscripted
     }
     func resetRemoteIdentity() throws { throw FixtureFailure.unscripted }
+    func keptRemoteIdentity() throws -> V3KeptRemoteIdentity? { nil }
+    func keepRemoteIdentity(_ kept: V3KeptRemoteIdentity) throws { throw FixtureFailure.unscripted }
+    func forgetKeptRemoteIdentity(_ identityID: String) throws { throw FixtureFailure.unscripted }
 }
 final class AuthManager: @unchecked Sendable {
     static let shared = AuthManager()

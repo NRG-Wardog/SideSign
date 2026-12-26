@@ -19,7 +19,7 @@ public enum OwnedODAAuthentication {
         opening.willSend(step)
         let reply = try await respelled(request, legacySession: legacySession,
                                         remoteSelected: remoteSelected, validateAfterResponse: validateAfterResponse)
-        opening.received(reply, for: step)
+        await opening.received(reply, for: step)
         return reply
     }
 
@@ -68,34 +68,39 @@ private func grandSlamStep(of request: URLRequest) -> String? {
 /// gives one identity the same answer every time (FrizzleM/SideInstaller 02dea161).
 /// The caller may then try a new identity, but only while no password proof has been
 /// sent. Only the transport writes here, from Apple's own reply to the opening step.
+/// `onAccepted` runs when that reply goes on to the password proof instead, before the
+/// proof is sent: the identity has passed, whatever becomes of the rest of the sign-in.
 public final class GrandSlamOpeningRecord: @unchecked Sendable {
     @TaskLocal public static var current: GrandSlamOpeningRecord?
     private static let identityRefusal = -29004
     private let lock = NSLock()
+    private let onAccepted: (@Sendable () async -> Void)?
     private var refused = false
     private var passedOpening = false
 
-    public init() {}
+    public init(onAccepted: (@Sendable () async -> Void)? = nil) { self.onAccepted = onAccepted }
 
     public var identityRefusedBeforeProof: Bool { lock.withLock { refused && !passedOpening } }
+    public var proofSent: Bool { lock.withLock { passedOpening } }
 
     fileprivate func willSend(_ step: String) {
         guard step != "init" else { return }
         lock.withLock { passedOpening = true }
     }
 
-    fileprivate func received(_ reply: (Data, URLResponse), for step: String) {
+    fileprivate func received(_ reply: (Data, URLResponse), for step: String) async {
         guard step == "init" else { return }
-        let value = Self.refusal(reply)
-        lock.withLock { refused = value }
+        let code = Self.code(reply)
+        lock.withLock { refused = code == Self.identityRefusal }
+        if code == 0 { await onAccepted?() }
     }
 
-    private static func refusal(_ reply: (Data, URLResponse)) -> Bool {
+    private static func code(_ reply: (Data, URLResponse)) -> Int? {
         guard (reply.1 as? HTTPURLResponse)?.statusCode == 200,
               let root = try? PropertyListSerialization.propertyList(from: reply.0, format: nil) as? [String: Any],
               let envelope = root["Response"] as? [String: Any],
-              let status = envelope["Status"] as? [String: Any] else { return false }
-        return status["ec"] as? Int == identityRefusal
+              let status = envelope["Status"] as? [String: Any] else { return nil }
+        return status["ec"] as? Int
     }
 }
 
